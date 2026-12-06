@@ -2,8 +2,12 @@
 __pycache__/
 *.pyc
 *.db
+*.db-backup-*
+*.db.backup-*
 .pytest_cache/
 node_modules/
 dist/
 .env
+.env.local
+.env.*.local
 .DS_Store

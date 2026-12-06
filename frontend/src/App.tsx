@@ -1,29 +1,20 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { api, ApiError } from "./api";
+import { useAuth } from "./auth";
+import { canPerform } from "./roles";
+import type {
+  Account,
+  Allocation,
+  AuditLog,
+  Expenditure,
+  JournalEntry,
+  Organization,
+  Project,
+  ProjectSummary,
+} from "./types";
 import "./styles.css";
 
-type Project = {
-  project_id: number;
-  name: string;
-  budget_minor: number;
-  allocated_minor: number;
-  spent_minor: number;
-  remaining_allocation_minor: number;
-};
-
-type AuditLog = {
-  id: number;
-  organization_id: number;
-  actor: string;
-  action: string;
-  entity_type: string;
-  entity_id: number;
-  details: string | null;
-  created_at: string;
-};
-
-const API = "http://127.0.0.1:8000";
-
-function money(amount: number) {
+function money(amount: number): string {
   return new Intl.NumberFormat("en-IN", {
     style: "currency",
     currency: "INR",
@@ -31,807 +22,596 @@ function money(amount: number) {
   }).format(amount / 100);
 }
 
-function budgetUtilization(spent: number, budget: number) {
-  if (budget <= 0) return 0;
-  return (spent / budget) * 100;
-}
-
-function budgetStatus(spent: number, budget: number) {
-  if (budget <= 0) return "No budget";
-  const percentage = budgetUtilization(spent, budget);
-
-  if (percentage >= 100) return "Budget exhausted";
-  if (percentage >= 80) return "Near budget limit";
-  return "On track";
-}
-
-function formatDate(value: string) {
+function formatDate(value: string): string {
   const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? value
+    : date.toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" });
+}
 
-  if (Number.isNaN(date.getTime())) {
-    return value;
+function errorText(error: unknown): string {
+  if (error instanceof ApiError) return error.message;
+  return "Something went wrong. Please try again.";
+}
+
+function amountInMinorUnits(value: string): number | null {
+  const amount = Number(value);
+  return Number.isFinite(amount) && amount > 0 ? Math.round(amount * 100) : null;
+}
+
+function AuthScreen() {
+  const { login, register, status } = useAuth();
+  const [mode, setMode] = useState<"login" | "register">("login");
+  const [fullName, setFullName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    setSubmitting(true);
+    try {
+      if (mode === "login") {
+        await login({ email: email.trim(), password });
+      } else {
+        await register({ full_name: fullName.trim(), email: email.trim(), password });
+      }
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setSubmitting(false);
+    }
   }
 
-  return date.toLocaleString("en-IN", {
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
+  const expired = status === "unauthorized";
+
+  return (
+    <main className="auth-page">
+      <section className="auth-card" aria-labelledby="auth-title">
+        <p className="eyebrow">NONPROFIT FINANCE</p>
+        <h1 id="auth-title">ImpactLedger</h1>
+        <p className="auth-intro">Transparent funds. Accountable impact.</p>
+        {expired && <p className="notice" role="status">Your session ended. Sign in to continue.</p>}
+        <div className="auth-tabs" role="tablist" aria-label="Account access">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "login"}
+            onClick={() => { setMode("login"); setError(""); }}
+          >
+            Sign in
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "register"}
+            onClick={() => { setMode("register"); setError(""); }}
+          >
+            Create account
+          </button>
+        </div>
+        <form className="auth-form" onSubmit={submit}>
+          {mode === "register" && (
+            <label>
+              Full name
+              <input
+                autoComplete="name"
+                value={fullName}
+                onChange={(event) => setFullName(event.target.value)}
+                maxLength={120}
+                required
+              />
+            </label>
+          )}
+          <label>
+            Email
+            <input
+              type="email"
+              autoComplete="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              maxLength={254}
+              required
+            />
+          </label>
+          <label>
+            Password
+            <input
+              type="password"
+              autoComplete={mode === "login" ? "current-password" : "new-password"}
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              minLength={mode === "register" ? 8 : 1}
+              maxLength={128}
+              required
+            />
+          </label>
+          {error && <p className="error" role="alert">{error}</p>}
+          <button className="primary-button" type="submit" disabled={submitting}>
+            {submitting ? "Please wait…" : mode === "login" ? "Sign in" : "Create account"}
+          </button>
+        </form>
+        <p className="auth-footnote">Use a unique password for this account.</p>
+      </section>
+    </main>
+  );
 }
 
+function OrganizationForm({
+  onCreated,
+  compact = false,
+}: {
+  onCreated: (organization: { id: number; name: string }) => void | Promise<void>;
+  compact?: boolean;
+}) {
+  const [name, setName] = useState("");
+  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
-function readableAction(action: string) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    setSubmitting(true);
+    try {
+      const organization = await api.createOrganization({ name: name.trim() });
+      setName("");
+      await onCreated(organization);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <form className={`project-form organization-form${compact ? " compact" : ""}`} onSubmit={submit}>
+      <h2>{compact ? "Add an organization" : "Create your organization"}</h2>
+      {!compact && <p>Creating an organization makes you its owner. You can add projects and financial records next.</p>}
+      <label htmlFor={compact ? "new-org-name" : "first-org-name"}>Organization name</label>
+      <input
+        id={compact ? "new-org-name" : "first-org-name"}
+        value={name}
+        onChange={(event) => setName(event.target.value)}
+        minLength={2}
+        maxLength={160}
+        required
+        placeholder="e.g. Community Learning Trust"
+      />
+      {error && <p className="error" role="alert">{error}</p>}
+      <button className="primary-button" type="submit" disabled={submitting}>
+        {submitting ? "Creating…" : "Create organization"}
+      </button>
+    </form>
+  );
+}
+
+function readableAction(action: string): string {
   return action.replace(/[._-]/g, " ");
 }
 
-
-function readableDetails(details: string | null) {
+function readableDetails(details: string | null): string {
   if (!details) return "—";
-
   try {
     const parsed: unknown = JSON.parse(details);
-
-    if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      Array.isArray(parsed)
-    ) {
-      return details;
-    }
-
-    return Object.entries(parsed as Record<string, unknown>)
-      .map(([key, value]) => {
-        const label = key
-          .replace(/[_-]/g, " ")
-          .replace(/\b\w/g, (char) => char.toUpperCase());
-
-        const isAmount =
-          key.endsWith("_minor") && typeof value === "number";
-
-        const formattedValue = isAmount
-          ? money(value)
-          : value !== null && typeof value === "object"
-            ? JSON.stringify(value)
-            : String(value);
-
-        return `${label}: ${formattedValue}`;
-      })
-      .join(" · ");
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return details;
+    return Object.entries(parsed as Record<string, unknown>).map(([key, value]) => {
+      const label = key.replace(/[_-]/g, " ").replace(/\b\w/g, (char) => char.toUpperCase());
+      const display = key.endsWith("_minor") && typeof value === "number"
+        ? money(value)
+        : value !== null && typeof value === "object" ? JSON.stringify(value) : String(value);
+      return `${label}: ${display}`;
+    }).join(" · ");
   } catch {
     return details;
   }
 }
 
-function getSpendingByCategory(logs: AuditLog[]) {
-  const totals: Record<string, number> = {};
-
-  for (const log of logs) {
-    if (log.action !== "expenditure.recorded") continue;
-
-    try {
-      const details = JSON.parse(log.details || "{}") as {
-        category?: string;
-        amount_minor?: number;
-      };
-
-      const category = details.category || "Uncategorized";
-      const amount = details.amount_minor;
-
-      if (typeof amount === "number" && amount > 0) {
-        totals[category] = (totals[category] || 0) + amount;
-      }
-    } catch {
-      // Ignore malformed audit details.
-    }
+function spendingByCategory(expenditures: Expenditure[]) {
+  const totals = new Map<string, number>();
+  for (const expenditure of expenditures) {
+    totals.set(expenditure.category, (totals.get(expenditure.category) ?? 0) + expenditure.amount_minor);
   }
-
-  return Object.entries(totals).map(([category, amount]) => ({
-    category,
-    amount,
-  }));
+  return Array.from(totals, ([category, amount]) => ({ category, amount }));
 }
 
-export default function App() {
+function Dashboard() {
+  const { user, logout } = useAuth();
+  const [organizations, setOrganizations] = useState<Organization[]>([]);
+  const [selectedOrganizationId, setSelectedOrganizationId] = useState("");
+  const [organizationLoading, setOrganizationLoading] = useState(true);
+  const [organizationError, setOrganizationError] = useState("");
+  const [showOrganizationForm, setShowOrganizationForm] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [summaries, setSummaries] = useState<ProjectSummary[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [journals, setJournals] = useState<JournalEntry[]>([]);
+  const [allocations, setAllocations] = useState<Allocation[]>([]);
+  const [expenditures, setExpenditures] = useState<Expenditure[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [refreshCount, setRefreshCount] = useState(0);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [selectedAction, setSelectedAction] = useState("all");
+
   const [showProjectForm, setShowProjectForm] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [projectDescription, setProjectDescription] = useState("");
   const [projectBudget, setProjectBudget] = useState("");
-  const [projectMessage, setProjectMessage] = useState("");
-  const [projectSubmitting, setProjectSubmitting] = useState(false);
-  const [selectedAction, setSelectedAction] = useState("all");
-  const [error, setError] = useState("");
-  const [auditError, setAuditError] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [auditLoading, setAuditLoading] = useState(true);
-  const [showExpenseForm, setShowExpenseForm] = useState(false);
-  const [expenseProjectId, setExpenseProjectId] = useState("1");
-  const [expenseAccountId, setExpenseAccountId] = useState("4");
-  const [cashAccountId, setCashAccountId] = useState("1");
-  const [expenseAmount, setExpenseAmount] = useState("");
-  const [expenseCategory, setExpenseCategory] = useState("");
-  const [expenseMessage, setExpenseMessage] = useState("");
-  const [expenseSubmitting, setExpenseSubmitting] = useState(false);
-  const [expandedProjectId, setExpandedProjectId] = useState<number | null>(null);
-  
-
-  async function createProject(event: React.FormEvent<HTMLFormElement>) {
-  event.preventDefault();
-  setProjectMessage("");
-
-  const budget = Number(projectBudget);
-
-  if (!projectName.trim()) {
-    setProjectMessage("Please enter a project name.");
-    return;
-  }
-
-  if (!Number.isFinite(budget) || budget <= 0) {
-    setProjectMessage("Enter a valid budget greater than zero.");
-    return;
-  }
-
-  setProjectSubmitting(true);
-
-  try {
-    const response = await fetch(`${API}/projects`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        organization_id: 1,
-        name: projectName.trim(),
-        description: projectDescription.trim(),
-        budget_minor: Math.round(budget * 100),
-      }),
-    });
-
-    if (!response.ok) {
-      const body = await response.json().catch(() => null);
-      throw new Error(
-        body?.detail
-          ? JSON.stringify(body.detail)
-          : "Could not create project."
-      );
-    }
-
-    setProjectName("");
-    setProjectDescription("");
-    setProjectBudget("");
-    setProjectMessage("Project created successfully.");
-    setShowProjectForm(false);
-
-    await refreshDashboard();
-  } catch (err) {
-    setProjectMessage(
-      err instanceof Error ? err.message : "Something went wrong."
-    );
-  } finally {
-    setProjectSubmitting(false);
-  }
-}
-
-  async function recordExpenditure(
-    event: React.FormEvent<HTMLFormElement>
-  ) {
-    event.preventDefault();
-    setExpenseMessage("");
-
-    const amount = Number(expenseAmount);
-
-    if (!Number.isFinite(amount) || amount <= 0) {
-      setExpenseMessage("Enter an amount greater than zero.");
-      return;
-    }
-
-    if (!expenseCategory.trim()) {
-      setExpenseMessage("Enter an expenditure category.");
-      return;
-    }
-
-    setExpenseSubmitting(true);
-
-    try {
-      const response = await fetch(`${API}/expenditures`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          organization_id: 1,
-          project_id: Number(expenseProjectId),
-          expense_account_id: Number(expenseAccountId),
-          cash_account_id: Number(cashAccountId),
-          amount_minor: Math.round(amount * 100),
-          category: expenseCategory.trim(),
-        }),
-      });
-
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        throw new Error(
-          body?.detail
-            ? JSON.stringify(body.detail)
-            : "Could not record expenditure."
-        );
-      }
-
-      setExpenseAmount("");
-      setExpenseCategory("");
-      setExpenseMessage("Expenditure recorded successfully.");
-
-      await refreshDashboard();
-    } catch (err) {
-      setExpenseMessage(
-        err instanceof Error ? err.message : "Something went wrong."
-      );
-    } finally {
-      setExpenseSubmitting(false);
-    }
-  }
-
-
-function exportAuditLogs() {
-  const headers = [
-    "ID",
-    "Action",
-    "Actor",
-    "Entity Type",
-    "Entity ID",
-    "Details",
-    "Timestamp",
-  ];
-
-  const escapeCsv = (value: unknown) => {
-    const text = String(value ?? "");
-    return `"${text.replace(/"/g, '""')}"`;
-  };
-
-  const rows = auditLogs.map((log) => [
-    log.id,
-    log.action,
-    log.actor,
-    log.entity_type,
-    log.entity_id,
-    readableDetails(log.details),
-    log.created_at,
-  ]);
-
-  const csv = [headers, ...rows]
-    .map((row) => row.map(escapeCsv).join(","))
-    .join("\r\n");
-
-  const blob = new Blob(["\uFEFF", csv], {
-    type: "text/csv;charset=utf-8;",
-  });
-
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-
-  link.href = url;
-  link.download = "impactledger-audit-trail.csv";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
-}
-
-
-  async function loadProjects() {
-    setLoading(true);
-    setError("");
-
-    try {
-      const response = await fetch(`${API}/transparency/projects`);
-
-      if (!response.ok) {
-        throw new Error("Could not load projects");
-      }
-
-      const data: Project[] = await response.json();
-      setProjects(data);
-    } catch {
-      setError("Cannot connect to FastAPI. Check that the backend is running.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function loadAuditLogs() {
-    setAuditLoading(true);
-    setAuditError("");
-
-    try {
-      const response = await fetch(`${API}/audit-logs`);
-
-      if (!response.ok) {
-        throw new Error("Could not load audit logs");
-      }
-
-      const data: AuditLog[] = await response.json();
-      setAuditLogs(data);
-    } catch {
-      setAuditError(
-        "Could not load the audit trail. Check the backend and API configuration."
-      );
-    } finally {
-      setAuditLoading(false);
-    }
-  }
-
-  async function refreshDashboard() {
-    await Promise.all([loadProjects(), loadAuditLogs()]);
-  }
+  const [showAccountForm, setShowAccountForm] = useState(false);
+  const [accountCode, setAccountCode] = useState("");
+  const [accountName, setAccountName] = useState("");
+  const [accountType, setAccountType] = useState<Account["account_type"]>("asset");
+  const [accountProjectId, setAccountProjectId] = useState("");
+  const [showJournalForm, setShowJournalForm] = useState(false);
+  const [journalReference, setJournalReference] = useState("");
+  const [journalDescription, setJournalDescription] = useState("");
+  const [journalDebitAccount, setJournalDebitAccount] = useState("");
+  const [journalCreditAccount, setJournalCreditAccount] = useState("");
+  const [journalAmount, setJournalAmount] = useState("");
+  const [journalProjectId, setJournalProjectId] = useState("");
+  const [showAllocationForm, setShowAllocationForm] = useState(false);
+  const [allocationProjectId, setAllocationProjectId] = useState("");
+  const [allocationAccountId, setAllocationAccountId] = useState("");
+  const [allocationAmount, setAllocationAmount] = useState("");
+  const [allocationNote, setAllocationNote] = useState("");
+  const [showExpenditureForm, setShowExpenditureForm] = useState(false);
+  const [expenditureProjectId, setExpenditureProjectId] = useState("");
+  const [expenseAccountId, setExpenseAccountId] = useState("");
+  const [cashAccountId, setCashAccountId] = useState("");
+  const [expenditureAmount, setExpenditureAmount] = useState("");
+  const [expenditureCategory, setExpenditureCategory] = useState("");
+  const [vendorReference, setVendorReference] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    void refreshDashboard();
-  }, []);
+    let active = true;
+    setOrganizationLoading(true);
+    void api.organizations().then((items) => {
+      if (!active) return;
+      setOrganizations(items);
+      setSelectedOrganizationId((current) =>
+        items.some((item) => String(item.id) === current) ? current : String(items[0]?.id ?? ""),
+      );
+      setOrganizationError("");
+    }).catch((err: unknown) => {
+      if (active) setOrganizationError(errorText(err));
+    }).finally(() => {
+      if (active) setOrganizationLoading(false);
+    });
+    return () => { active = false; };
+  }, [user?.id]);
 
-  const totals = {
-    budget: projects.reduce((sum, p) => sum + p.budget_minor, 0),
-    allocated: projects.reduce((sum, p) => sum + p.allocated_minor, 0),
-    spent: projects.reduce((sum, p) => sum + p.spent_minor, 0),
-    remaining: projects.reduce(
-      (sum, p) => sum + p.remaining_allocation_minor,
-      0
-    ),
-  };
+  const organization = organizations.find((item) => String(item.id) === selectedOrganizationId);
+  const canManageProjects = canPerform(organization?.role, "manageProjects");
+  const canManageFinance = canPerform(organization?.role, "manageFinance");
+  const canViewAudit = canPerform(organization?.role, "viewAudit");
 
-  const spendingByCategory = getSpendingByCategory(auditLogs);
+  useEffect(() => {
+    const organizationId = Number(selectedOrganizationId);
+    if (!Number.isInteger(organizationId) || organizationId <= 0) {
+      setLoading(false);
+      return;
+    }
 
-    const totalCategorySpending = spendingByCategory.reduce(
-      (sum, item) => sum + item.amount,
-      0
-  );
+    let active = true;
+    setLoading(true);
+    setError("");
+    void Promise.all([
+      api.projects(organizationId),
+      api.transparency(organizationId),
+      api.accounts(organizationId),
+      api.journalEntries(organizationId),
+      api.allocations(organizationId),
+      api.expenditures(organizationId),
+      canViewAudit ? api.auditLogs(organizationId) : Promise.resolve([] as AuditLog[]),
+    ]).then(([projectRows, transparencyRows, accountRows, journalRows, allocationRows, expenditureRows, logRows]) => {
+      if (!active) return;
+      setProjects(projectRows);
+      setSummaries(transparencyRows);
+      setAccounts(accountRows);
+      setJournals(journalRows);
+      setAllocations(allocationRows);
+      setExpenditures(expenditureRows);
+      setAuditLogs(logRows);
+    }).catch((err: unknown) => {
+      if (active) setError(errorText(err));
+    }).finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => { active = false; };
+  }, [selectedOrganizationId, refreshCount, canViewAudit]);
 
-
-const actionTypes = Array.from(
-  new Set(auditLogs.map((log) => log.action))
-).sort();
-
-const filteredAuditLogs =
-  selectedAction === "all"
+  const totals = useMemo(() => summaries.reduce((sum, project) => ({
+    budget: sum.budget + project.budget_minor,
+    allocated: sum.allocated + project.allocated_minor,
+    spent: sum.spent + project.spent_minor,
+    remaining: sum.remaining + project.remaining_allocation_minor,
+  }), { budget: 0, allocated: 0, spent: 0, remaining: 0 }), [summaries]);
+  const categoryTotals = spendingByCategory(expenditures);
+  const totalCategorySpend = categoryTotals.reduce((sum, item) => sum + item.amount, 0);
+  const actionTypes = Array.from(new Set(auditLogs.map((log) => log.action))).sort();
+  const filteredAuditLogs = selectedAction === "all"
     ? auditLogs
     : auditLogs.filter((log) => log.action === selectedAction);
+  const assetAccounts = accounts.filter((account) => account.account_type === "asset");
+  const expenseAccounts = accounts.filter((account) => account.account_type === "expense");
 
+  async function handleOrganizationCreated(created: { id: number; name: string }) {
+    const items = await api.organizations();
+    setOrganizations(items);
+    setSelectedOrganizationId(String(created.id));
+    setShowOrganizationForm(false);
+    setNotice(`${created.name} is ready. Your role is owner.`);
+  }
+
+  async function perform(event: FormEvent<HTMLFormElement>, action: () => Promise<unknown>, message: string) {
+    event.preventDefault();
+    setError("");
+    setNotice("");
+    setSubmitting(true);
+    try {
+      await action();
+      setNotice(message);
+      setRefreshCount((count) => count + 1);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function exportAuditLogs() {
+    const headers = ["ID", "Action", "Actor", "Entity Type", "Entity ID", "Details", "Timestamp"];
+    const quote = (value: unknown) => {
+      const text = String(value ?? "");
+      const spreadsheetSafe = /^[\s]*[=+\-@]/.test(text) ? `'${text}` : text;
+      return `"${spreadsheetSafe.replace(/"/g, '""')}"`;
+    };
+    const rows = auditLogs.map((log) => [log.id, log.action, log.actor, log.entity_type, log.entity_id, readableDetails(log.details), log.created_at]);
+    const csv = [headers, ...rows].map((row) => row.map(quote).join(",")).join("\r\n");
+    const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "impactledger-audit-trail.csv";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
 
   return (
-    <main className="dashboard">
-      <header>
-        <div>
-          <p className="eyebrow">NONPROFIT FINANCE</p>
-          <h1>ImpactLedger</h1>
-          <p>Transparent funds. Accountable impact.</p>
-        </div>
-
-        <button onClick={() => void refreshDashboard()}>
-          Refresh dashboard
-        </button>
-      </header>
-
-      <section className="banner">
-        <h2>Every rupee should be accountable.</h2>
-        <p>Financial transparency, backed by recorded transactions.</p>
-      </section>
-
-      {error && <p className="error">{error}</p>}
-
-      <h2>Financial overview</h2>
-
-      <section className="stats">
-        <article>
-          <p>Project budgets</p>
-          <strong>{money(totals.budget)}</strong>
-        </article>
-        <article>
-          <p>Funds allocated</p>
-          <strong>{money(totals.allocated)}</strong>
-        </article>
-        <article>
-          <p>Funds spent</p>
-          <strong>{money(totals.spent)}</strong>
-        </article>
-        <article>
-          <p>Allocation remaining</p>
-          <strong>{money(totals.remaining)}</strong>
-        </article>
-      </section>
-
-      <section className="spending-section">
-        <h2>Spending by Category</h2>
-        <p>Recorded expenditure grouped by category.</p>
-
-        {spendingByCategory.length === 0 ? (
-          <p>No expenditure records available yet.</p>
-        ) : (
-          <div className="spending-list">
-            {spendingByCategory.map((item) => {
-              const percentage =
-                totalCategorySpending > 0
-                  ? (item.amount / totalCategorySpending) * 100
-                  : 0;
-
-              return (
-                <article className="spending-item" key={item.category}>
-                  <div className="spending-label">
-                    <strong>{item.category}</strong>
-                    <span>{money(item.amount)}</span>
-                  </div>
-
-                  <div className="spending-track">
-                    <div
-                      className="spending-fill"
-                      style={{ width: `${percentage}%` }}
-                    />
-                  </div>
-
-                  <small>{percentage.toFixed(1)}% of recorded spending</small>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      <div className="section-heading">
-  <h2>Project transparency</h2>
-
-  <button
-    type="button"
-    onClick={() => {
-      setProjectMessage("");
-      setShowProjectForm((current) => !current);
-    }}
-  >
-    {showProjectForm ? "Cancel" : "+ Create Project"}
-  </button>
-</div>
-
-{projectMessage && (
-  <p role="status" className="project-message">
-    {projectMessage}
-  </p>
-)}
-
-{showProjectForm && (
-  <form className="project-form" onSubmit={createProject}>
-    <h3>Create a new project</h3>
-
-    <label htmlFor="project-name">Project name</label>
-    <input
-      id="project-name"
-      value={projectName}
-      onChange={(event) => setProjectName(event.target.value)}
-      placeholder="e.g. Rural Education Initiative"
-      maxLength={160}
-      required
-    />
-
-    <label htmlFor="project-description">Description</label>
-    <textarea
-      id="project-description"
-      value={projectDescription}
-      onChange={(event) => setProjectDescription(event.target.value)}
-      placeholder="What will this project achieve?"
-    />
-
-      <label htmlFor="project-budget">Budget (₹)</label>
-      <input
-        id="project-budget"
-        type="number"
-        min="0.01"
-        step="0.01"
-        value={projectBudget}
-        onChange={(event) => setProjectBudget(event.target.value)}
-        placeholder="50000"
-        required
-      />
-
-      <button type="submit" disabled={projectSubmitting}>
-        {projectSubmitting ? "Creating..." : "Create Project"}
-      </button>
-    </form>
-    )}
-
-      {loading && <p>Loading projects...</p>}
-
-      {!loading && !error && projects.length === 0 && (
-        <p>No projects yet. Create one through the API documentation.</p>
-      )}
-
-    <div className="section-heading">
-      <h2>Record spending</h2>
-      <button
-        type="button"
-        onClick={() => {
-          setExpenseMessage("");
-          setShowExpenseForm((current) => !current);
-        }}
-      >
-        {showExpenseForm ? "Cancel" : "+ Record Expenditure"}
-      </button>
-    </div>
-
-    {expenseMessage && (
-      <p role="status" className="project-message">
-        {expenseMessage}
-      </p>
-    )}
-
-    {showExpenseForm && (
-      <form className="project-form" onSubmit={recordExpenditure}>
-        <h3>Record a new expenditure</h3>
-
-        <label htmlFor="expense-project">Project</label>
-        <select
-          id="expense-project"
-          value={expenseProjectId}
-          onChange={(event) => setExpenseProjectId(event.target.value)}
-          required
-        >
-          {projects.map((project) => (
-            <option key={project.project_id} value={project.project_id}>
-              {project.name}
-            </option>
-          ))}
-        </select>
-
-        <label htmlFor="expense-amount">Amount (₹)</label>
-        <input
-          id="expense-amount"
-          type="number"
-          min="0.01"
-          step="0.01"
-          value={expenseAmount}
-          onChange={(event) => setExpenseAmount(event.target.value)}
-          placeholder="500"
-          required
-        />
-
-        <label htmlFor="expense-category">Category</label>
-        <input
-          id="expense-category"
-          value={expenseCategory}
-          onChange={(event) => setExpenseCategory(event.target.value)}
-          placeholder="Project Supplies"
-          required
-        />
-
-        <label htmlFor="expense-account">Expense account ID</label>
-        <input
-          id="expense-account"
-          type="number"
-          min="1"
-          value={expenseAccountId}
-          onChange={(event) => setExpenseAccountId(event.target.value)}
-          required
-        />
-
-        <label htmlFor="cash-account">Cash account ID</label>
-        <input
-          id="cash-account"
-          type="number"
-          min="1"
-          value={cashAccountId}
-          onChange={(event) => setCashAccountId(event.target.value)}
-          required
-        />
-
-        <button type="submit" disabled={expenseSubmitting}>
-          {expenseSubmitting ? "Recording..." : "Record Expenditure"}
-        </button>
-      </form>
-    )}
-      <section className="projects">
-        {projects.map((project) => {
-          const utilization = budgetUtilization(
-            project.spent_minor,
-            project.budget_minor
-          );
-
-          const progressWidth = Math.min(100, Math.max(0, utilization));
-          const status = budgetStatus(
-            project.spent_minor,
-            project.budget_minor
-          );
-
-          const statusClass =
-            status === "Budget exhausted"
-              ? "budget-status exhausted"
-              : status === "Near budget limit"
-                ? "budget-status warning"
-                : "budget-status healthy";
-
-          return (
-            <article className="project" key={project.project_id}>
-              <div className="project-heading">
-                <h3>{project.name}</h3>
-                <span className={statusClass}>{status}</span>
-              </div>
-
-              <p>Budget: {money(project.budget_minor)}</p>
-              <p>Allocated: {money(project.allocated_minor)}</p>
-              <p>Spent: {money(project.spent_minor)}</p>
-              <p>
-                Remaining allocation:{" "}
-                {money(project.remaining_allocation_minor)}
-              </p>
-
-              <div className="budget-progress-heading">
-                <span>Budget utilization</span>
-                <strong>
-                  {project.budget_minor > 0
-                    ? `${utilization.toFixed(1)}%`
-                    : "N/A"}
-                </strong>
-              </div>
-
-              <div
-                className="budget-progress-track"
-                role="progressbar"
-                aria-label={`${project.name} budget utilization`}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={progressWidth}
-              >
-                <div
-                  className={`budget-progress-fill ${
-                    utilization >= 100
-                      ? "exhausted"
-                      : utilization >= 80
-                        ? "warning"
-                        : ""
-                  }`}
-                  style={{ width: `${progressWidth}%` }}
-                />
-              </div>
-
-              {utilization > 100 && (
-                <p className="budget-overrun">
-                  Spending exceeds the project budget by{" "}
-                  {money(project.spent_minor - project.budget_minor)}.
-                </p>
-              )}
-
-              <button
-  type="button"
-  className="details-button"
-  onClick={() =>
-    setExpandedProjectId((current) =>
-      current === project.project_id ? null : project.project_id
-    )
-  }
->
-  {expandedProjectId === project.project_id
-    ? "Hide details"
-    : "View project details"}
-</button>
-
-{expandedProjectId === project.project_id && (
-  <div className="project-details">
-    <h4>Financial details</h4>
-
-    <p>
-      Budget utilization:{" "}
-      {project.budget_minor > 0
-        ? ((project.spent_minor / project.budget_minor) * 100).toFixed(2)
-        : "0.00"}
-      %
-    </p>
-
-    <p>
-      Unallocated budget:{" "}
-      {money(project.budget_minor - project.allocated_minor)}
-    </p>
-
-    <p>
-      Unspent allocation:{" "}
-      {money(project.allocated_minor - project.spent_minor)}
-    </p>
-
-    <p>Project ID: {project.project_id}</p>
-  </div>
-)}
-            </article>
-            
-          );
-        })}
-      </section>
-
-
-      <section className="audit-section">
-        <div className="audit-heading">
+    <div className="app">
+      <aside>
+        <p className="logo">Impact<span>Ledger</span></p>
+        <p className="navlabel">WORKSPACE</p>
+        <span className="nav active">Overview</span>
+        <span className="nav">Projects &amp; finance</span>
+        {canViewAudit && <span className="nav">Audit trail</span>}
+        <div className="asidebottom">Transparent funds.<br />Accountable impact.</div>
+      </aside>
+      <main className="dashboard">
+        <header className="dashboard-header">
           <div>
-            <p className="eyebrow">ACCOUNTABILITY</p>
-            <h2>Audit Trail</h2>
-            <p>A chronological record of actions stored by the system.</p>
+            <p className="eyebrow">NONPROFIT FINANCE</p>
+            <h1>ImpactLedger</h1>
+            <p>Transparent funds. Accountable impact.</p>
           </div>
-          
-          <div className="audit-controls">
-            <label htmlFor="audit-action-filter">Filter by action</label>
-            <select
-              id="audit-action-filter"
-              value={selectedAction}
-              onChange={(event) => setSelectedAction(event.target.value)}
-            >
-              <option value="all">All actions</option>
-              {actionTypes.map((action) => (
-                <option key={action} value={action}>
-                  {readableAction(action)}
-                </option>
-              ))}
-            </select>
-
-            <div className="audit-actions">
-  <span className="audit-count">
-    {auditLogs.length} records
-  </span>
-
-  <button
-    type="button"
-    onClick={exportAuditLogs}
-    disabled={auditLogs.length === 0}
-  >
-    Export CSV
-  </button>
-</div>
+          <div className="header-actions">
+            {organizations.length > 0 && (
+              <label className="organization-picker">
+                Organization
+                <select
+                  aria-label="Organization"
+                  value={selectedOrganizationId}
+                  onChange={(event) => setSelectedOrganizationId(event.target.value)}
+                >
+                  {organizations.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.role}</option>)}
+                </select>
+              </label>
+            )}
+            {organization && <span className="user-summary">{user?.full_name} · {organization.role}</span>}
+            <button type="button" onClick={() => setRefreshCount((count) => count + 1)} disabled={!organization}>Refresh</button>
+            <button type="button" onClick={logout}>Sign out</button>
           </div>
+        </header>
 
-        </div>
+        {organizationError && <p className="error" role="alert">{organizationError}</p>}
+        {notice && <p className="notice" role="status">{notice}</p>}
+        {error && <p className="error" role="alert">{error}</p>}
+        {organizationLoading && <p>Loading your organizations…</p>}
 
-        {auditLoading && <p>Loading audit records...</p>}
-
-        {auditError && <p className="error">{auditError}</p>}
-
-        {!auditLoading && !auditError && filteredAuditLogs.length === 0 && (
-        <p>
-          {auditLogs.length === 0
-            ? "No audit records yet. Actions recorded through the API will appear here."
-            : "No records match this action filter."}
-        </p>
+        {!organizationLoading && organizations.length === 0 && (
+          <section className="onboarding-card">
+            <p className="eyebrow">GET STARTED</p>
+            <h2>Your workspace starts with an organization</h2>
+            <p>After creation, you will be its owner and can set up projects and financial records.</p>
+            <OrganizationForm onCreated={handleOrganizationCreated} />
+          </section>
         )}
 
-        {!auditLoading && auditLogs.length > 0 && (
-          <div className="audit-table-wrapper">
-            <table className="audit-table">
-              <thead>
-                <tr>
-                  <th>Action</th>
-                  <th>Actor</th>
-                  <th>Record</th>
-                  <th>Details</th>
-                  <th>Timestamp</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredAuditLogs.map((log) => (
-                  <tr key={log.id}>
-                    <td>
-                      <span className="audit-action">
-                        {readableAction(log.action)}
-                      </span>
-                    </td>
-                    <td>{log.actor || "System"}</td>
-                    <td>
-                      <strong>{log.entity_type}</strong>
-                      <span className="audit-entity-id">
-                        ID: {log.entity_id}
-                      </span>
-                    </td>
-                    <td className="audit-details">
-                      {readableDetails(log.details)}
-                    </td>
-                    <td className="audit-timestamp">
-                      {formatDate(log.created_at)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+        {!organizationLoading && organization && (
+          <>
+            {showOrganizationForm && <OrganizationForm compact onCreated={handleOrganizationCreated} />}
+            <section className="banner">
+              <div><h2>Every rupee should be accountable.</h2><p>Financial transparency, backed by recorded transactions.</p></div>
+              <button type="button" onClick={() => setShowOrganizationForm((shown) => !shown)}>
+                {showOrganizationForm ? "Cancel" : "+ Add organization"}
+              </button>
+            </section>
 
-      <footer>ImpactLedger · Nonprofit fund transparency</footer>
-    </main>
+            <div className="section-heading"><div><h2>Financial overview</h2><p>{organization.name}</p></div><span>{organization.role.toUpperCase()}</span></div>
+            <section className="stats">
+              <article><p>Project budgets</p><strong>{money(totals.budget)}</strong></article>
+              <article><p>Funds allocated</p><strong>{money(totals.allocated)}</strong></article>
+              <article><p>Funds spent</p><strong>{money(totals.spent)}</strong></article>
+              <article><p>Allocation remaining</p><strong>{money(totals.remaining)}</strong></article>
+            </section>
+
+            <section className="spending-section">
+              <h2>Spending by category</h2>
+              <p>Recorded expenditure grouped by category.</p>
+              {categoryTotals.length === 0 ? <p>No expenditure records available yet.</p> : (
+                <div className="spending-list">
+                  {categoryTotals.map((item) => {
+                    const percentage = totalCategorySpend ? item.amount / totalCategorySpend * 100 : 0;
+                    return <article className="spending-item" key={item.category}>
+                      <div className="spending-label"><strong>{item.category}</strong><span>{money(item.amount)}</span></div>
+                      <div className="spending-track"><div className="spending-fill" style={{ width: `${percentage}%` }} /></div>
+                      <small>{percentage.toFixed(1)}% of recorded spending</small>
+                    </article>;
+                  })}
+                </div>
+              )}
+            </section>
+
+            <div className="section-heading">
+              <div><h2>Project transparency</h2><p>Project budgets, allocations, and spending.</p></div>
+              {canManageProjects && <button type="button" onClick={() => setShowProjectForm((shown) => !shown)}>{showProjectForm ? "Cancel" : "+ Create project"}</button>}
+            </div>
+            {showProjectForm && canManageProjects && (
+              <form className="project-form" onSubmit={(event) => perform(event, async () => {
+                const amount = amountInMinorUnits(projectBudget);
+                if (!amount || !organization) throw new Error("Enter a budget greater than zero.");
+                await api.createProject({ organization_id: organization.id, name: projectName.trim(), description: projectDescription.trim(), budget_minor: amount });
+                setProjectName(""); setProjectDescription(""); setProjectBudget(""); setShowProjectForm(false);
+              }, "Project created successfully.")}>
+                <h3>Create a project</h3>
+                <label>Project name<input value={projectName} onChange={(event) => setProjectName(event.target.value)} maxLength={160} required /></label>
+                <label>Description<textarea value={projectDescription} onChange={(event) => setProjectDescription(event.target.value)} maxLength={1000} /></label>
+                <label>Budget (₹)<input type="number" min="0.01" step="0.01" value={projectBudget} onChange={(event) => setProjectBudget(event.target.value)} required /></label>
+                <button className="primary-button" type="submit" disabled={submitting}>{submitting ? "Creating…" : "Create project"}</button>
+              </form>
+            )}
+            {loading ? <p>Loading organization records…</p> : summaries.length === 0 ? <p className="empty">No projects yet. Create a project to start tracking funds.</p> : (
+              <section className="projects">
+                {summaries.map((project) => {
+                  const utilization = project.budget_minor > 0 ? project.spent_minor / project.budget_minor * 100 : 0;
+                  const status = project.budget_minor <= 0 ? "No budget" : utilization >= 100 ? "Budget exhausted" : utilization >= 80 ? "Near budget limit" : "On track";
+                  const statusClass = utilization >= 100 ? "exhausted" : utilization >= 80 ? "warning" : "healthy";
+                  return <article className="project" key={project.project_id}>
+                    <div className="project-heading"><h3>{project.name}</h3><span className={`budget-status ${statusClass}`}>{status}</span></div>
+                    <div className="metrics">
+                      <div><small>Budget</small><strong>{money(project.budget_minor)}</strong></div>
+                      <div><small>Allocated</small><strong>{money(project.allocated_minor)}</strong></div>
+                      <div><small>Spent</small><strong>{money(project.spent_minor)}</strong></div>
+                      <div><small>Unspent allocation</small><strong>{money(project.remaining_allocation_minor)}</strong></div>
+                    </div>
+                    <div className="budget-progress-heading"><span>Budget utilization</span><strong>{project.budget_minor > 0 ? `${utilization.toFixed(1)}%` : "N/A"}</strong></div>
+                    <div className="budget-progress-track" role="progressbar" aria-label={`${project.name} budget utilization`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, Math.max(0, utilization))}>
+                      <div className={`budget-progress-fill ${statusClass}`} style={{ width: `${Math.min(100, Math.max(0, utilization))}%` }} />
+                    </div>
+                    {utilization > 100 && <p className="budget-overrun">Spending exceeds the project budget by {money(project.spent_minor - project.budget_minor)}.</p>}
+                  </article>;
+                })}
+              </section>
+            )}
+
+            <section className="records-section">
+              <div className="section-heading"><div><h2>Financial records</h2><p>Accounts, journal entries, allocations, and expenditures for this organization.</p></div></div>
+              {canManageFinance && <div className="action-row">
+                <button type="button" onClick={() => setShowAccountForm((shown) => !shown)}>{showAccountForm ? "Close account form" : "+ Account"}</button>
+                <button type="button" onClick={() => setShowJournalForm((shown) => !shown)} disabled={accounts.length < 2}>{showJournalForm ? "Close journal form" : "+ Journal entry"}</button>
+                <button type="button" onClick={() => setShowAllocationForm((shown) => !shown)} disabled={!projects.length || !assetAccounts.length}>{showAllocationForm ? "Close allocation form" : "+ Allocation"}</button>
+                <button type="button" onClick={() => setShowExpenditureForm((shown) => !shown)} disabled={!projects.length || !assetAccounts.length || !expenseAccounts.length}>{showExpenditureForm ? "Close expenditure form" : "+ Expenditure"}</button>
+              </div>}
+
+              {showAccountForm && canManageFinance && <form className="project-form" onSubmit={(event) => perform(event, async () => {
+                if (!organization) return;
+                await api.createAccount({ organization_id: organization.id, code: accountCode.trim(), name: accountName.trim(), account_type: accountType, restricted: false, project_id: accountProjectId ? Number(accountProjectId) : null });
+                setAccountCode(""); setAccountName(""); setShowAccountForm(false);
+              }, "Account created successfully.")}>
+                <h3>Create an account</h3>
+                <label>Account code<input value={accountCode} onChange={(event) => setAccountCode(event.target.value)} maxLength={32} required /></label>
+                <label>Account name<input value={accountName} onChange={(event) => setAccountName(event.target.value)} maxLength={120} required /></label>
+                <label>Type<select value={accountType} onChange={(event) => setAccountType(event.target.value as Account["account_type"])}><option value="asset">Asset</option><option value="liability">Liability</option><option value="equity">Equity</option><option value="revenue">Revenue</option><option value="expense">Expense</option></select></label>
+                <label>Project, if assigned<select value={accountProjectId} onChange={(event) => setAccountProjectId(event.target.value)}><option value="">Organization-wide</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+                <button className="primary-button" type="submit" disabled={submitting}>{submitting ? "Creating…" : "Create account"}</button>
+              </form>}
+
+              {showJournalForm && canManageFinance && <form className="project-form" onSubmit={(event) => perform(event, async () => {
+                const amount = amountInMinorUnits(journalAmount);
+                if (!organization || !amount) throw new Error("Enter an amount greater than zero.");
+                await api.createJournalEntry({ organization_id: organization.id, reference: journalReference.trim(), description: journalDescription.trim(), lines: [
+                  { account_id: Number(journalDebitAccount), debit_minor: amount, credit_minor: 0, project_id: journalProjectId ? Number(journalProjectId) : null, memo: journalDescription.trim() },
+                  { account_id: Number(journalCreditAccount), debit_minor: 0, credit_minor: amount, project_id: journalProjectId ? Number(journalProjectId) : null, memo: journalDescription.trim() },
+                ] });
+                setJournalReference(""); setJournalDescription(""); setJournalAmount(""); setShowJournalForm(false);
+              }, "Journal entry posted successfully.")}>
+                <h3>Post a balanced journal entry</h3>
+                <label>Reference<input value={journalReference} onChange={(event) => setJournalReference(event.target.value)} maxLength={100} required /></label>
+                <label>Description<input value={journalDescription} onChange={(event) => setJournalDescription(event.target.value)} maxLength={300} required /></label>
+                <label>Debit account<select value={journalDebitAccount} onChange={(event) => setJournalDebitAccount(event.target.value)} required><option value="">Choose account</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.code} · {account.name}</option>)}</select></label>
+                <label>Credit account<select value={journalCreditAccount} onChange={(event) => setJournalCreditAccount(event.target.value)} required><option value="">Choose account</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.code} · {account.name}</option>)}</select></label>
+                <label>Project, if applicable<select value={journalProjectId} onChange={(event) => setJournalProjectId(event.target.value)}><option value="">No project</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+                <label>Amount (₹)<input type="number" min="0.01" step="0.01" value={journalAmount} onChange={(event) => setJournalAmount(event.target.value)} required /></label>
+                <button className="primary-button" type="submit" disabled={submitting || accounts.length < 2}>{submitting ? "Posting…" : "Post journal entry"}</button>
+              </form>}
+
+              {showAllocationForm && canManageFinance && <form className="project-form" onSubmit={(event) => perform(event, async () => {
+                const amount = amountInMinorUnits(allocationAmount);
+                if (!organization || !amount) throw new Error("Enter an amount greater than zero.");
+                await api.createAllocation({ organization_id: organization.id, project_id: Number(allocationProjectId), source_account_id: Number(allocationAccountId), amount_minor: amount, note: allocationNote.trim() });
+                setAllocationAmount(""); setAllocationNote(""); setShowAllocationForm(false);
+              }, "Funds allocated successfully.")}>
+                <h3>Allocate funds to a project</h3>
+                <label>Project<select value={allocationProjectId} onChange={(event) => setAllocationProjectId(event.target.value)} required><option value="">Choose project</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+                <label>Source asset account<select value={allocationAccountId} onChange={(event) => setAllocationAccountId(event.target.value)} required><option value="">Choose account</option>{assetAccounts.map((account) => <option key={account.id} value={account.id}>{account.code} · {account.name}</option>)}</select></label>
+                <label>Amount (₹)<input type="number" min="0.01" step="0.01" value={allocationAmount} onChange={(event) => setAllocationAmount(event.target.value)} required /></label>
+                <label>Note<input value={allocationNote} onChange={(event) => setAllocationNote(event.target.value)} maxLength={250} /></label>
+                <button className="primary-button" type="submit" disabled={submitting}>{submitting ? "Saving…" : "Allocate funds"}</button>
+              </form>}
+
+              {showExpenditureForm && canManageFinance && <form className="project-form" onSubmit={(event) => perform(event, async () => {
+                const amount = amountInMinorUnits(expenditureAmount);
+                if (!organization || !amount) throw new Error("Enter an amount greater than zero.");
+                await api.createExpenditure({ organization_id: organization.id, project_id: Number(expenditureProjectId), expense_account_id: Number(expenseAccountId), cash_account_id: Number(cashAccountId), amount_minor: amount, category: expenditureCategory.trim(), vendor_reference: vendorReference.trim() });
+                setExpenditureAmount(""); setExpenditureCategory(""); setVendorReference(""); setShowExpenditureForm(false);
+              }, "Expenditure recorded successfully.")}>
+                <h3>Record a project expenditure</h3>
+                <label>Project<select value={expenditureProjectId} onChange={(event) => setExpenditureProjectId(event.target.value)} required><option value="">Choose project</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+                <label>Expense account<select value={expenseAccountId} onChange={(event) => setExpenseAccountId(event.target.value)} required><option value="">Choose account</option>{expenseAccounts.map((account) => <option key={account.id} value={account.id}>{account.code} · {account.name}</option>)}</select></label>
+                <label>Cash asset account<select value={cashAccountId} onChange={(event) => setCashAccountId(event.target.value)} required><option value="">Choose account</option>{assetAccounts.map((account) => <option key={account.id} value={account.id}>{account.code} · {account.name}</option>)}</select></label>
+                <label>Amount (₹)<input type="number" min="0.01" step="0.01" value={expenditureAmount} onChange={(event) => setExpenditureAmount(event.target.value)} required /></label>
+                <label>Category<input value={expenditureCategory} onChange={(event) => setExpenditureCategory(event.target.value)} maxLength={120} required /></label>
+                <label>Vendor reference, optional<input value={vendorReference} onChange={(event) => setVendorReference(event.target.value)} maxLength={120} /></label>
+                <button className="primary-button" type="submit" disabled={submitting}>{submitting ? "Recording…" : "Record expenditure"}</button>
+              </form>}
+
+              <div className="records-grid">
+                <section className="record-card"><h3>Accounts <span>{accounts.length}</span></h3>{accounts.length === 0 ? <p>No accounts yet.</p> : <div className="table-scroll"><table><thead><tr><th>Code</th><th>Name</th><th>Type</th></tr></thead><tbody>{accounts.map((account) => <tr key={account.id}><td>{account.code}</td><td>{account.name}</td><td>{account.account_type}</td></tr>)}</tbody></table></div>}</section>
+                <section className="record-card"><h3>Journal entries <span>{journals.length}</span></h3>{journals.length === 0 ? <p>No journal entries yet.</p> : <div className="table-scroll"><table><thead><tr><th>Reference</th><th>Description</th><th>Date</th></tr></thead><tbody>{journals.map((entry) => <tr key={entry.id}><td>{entry.reference}</td><td>{entry.description}</td><td>{formatDate(entry.created_at)}</td></tr>)}</tbody></table></div>}</section>
+                <section className="record-card"><h3>Allocations <span>{allocations.length}</span></h3>{allocations.length === 0 ? <p>No allocations yet.</p> : <div className="table-scroll"><table><thead><tr><th>Project</th><th>Source account</th><th>Amount</th></tr></thead><tbody>{allocations.map((allocation) => <tr key={allocation.id}><td>{projects.find((item) => item.id === allocation.project_id)?.name ?? `Project ${allocation.project_id}`}</td><td>{accounts.find((item) => item.id === allocation.source_account_id)?.name ?? `Account ${allocation.source_account_id}`}</td><td>{money(allocation.amount_minor)}</td></tr>)}</tbody></table></div>}</section>
+                <section className="record-card"><h3>Expenditures <span>{expenditures.length}</span></h3>{expenditures.length === 0 ? <p>No expenditures yet.</p> : <div className="table-scroll"><table><thead><tr><th>Category</th><th>Project</th><th>Amount</th></tr></thead><tbody>{expenditures.map((item) => <tr key={item.id}><td>{item.category}</td><td>{projects.find((project) => project.id === item.project_id)?.name ?? `Project ${item.project_id}`}</td><td>{money(item.amount_minor)}</td></tr>)}</tbody></table></div>}</section>
+              </div>
+            </section>
+
+            {canViewAudit && <section className="audit-section">
+              <div className="audit-heading">
+                <div><p className="eyebrow">ACCOUNTABILITY</p><h2>Audit trail</h2><p>A chronological record of actions stored by the system.</p></div>
+                <div className="audit-controls">
+                  <label htmlFor="audit-action-filter">Filter by action</label>
+                  <select id="audit-action-filter" value={selectedAction} onChange={(event) => setSelectedAction(event.target.value)}><option value="all">All actions</option>{actionTypes.map((action) => <option key={action} value={action}>{readableAction(action)}</option>)}</select>
+                  <span className="audit-count">{auditLogs.length} records</span>
+                  <button type="button" onClick={exportAuditLogs} disabled={!auditLogs.length}>Export CSV</button>
+                </div>
+              </div>
+              {filteredAuditLogs.length === 0 ? <p>No audit records match this view.</p> : <div className="audit-table-wrapper"><table className="audit-table"><thead><tr><th>Action</th><th>Actor</th><th>Record</th><th>Details</th><th>Timestamp</th></tr></thead><tbody>{filteredAuditLogs.map((log) => <tr key={log.id}><td>{readableAction(log.action)}</td><td>{log.actor || "System"}</td><td>{log.entity_type} · {log.entity_id}</td><td className="audit-details">{readableDetails(log.details)}</td><td>{formatDate(log.created_at)}</td></tr>)}</tbody></table></div>}
+            </section>}
+            <footer>ImpactLedger · Nonprofit fund transparency</footer>
+          </>
+        )}
+      </main>
+    </div>
   );
+}
+
+export default function App() {
+  const { status } = useAuth();
+  if (status === "loading") return <main className="auth-page"><p role="status">Loading your session…</p></main>;
+  if (status === "anonymous" || status === "unauthorized") return <AuthScreen />;
+  return <Dashboard />;
 }
